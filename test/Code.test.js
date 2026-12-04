@@ -217,6 +217,23 @@ describe("normalizeLineMessage", () => {
     const { api } = loadGas();
     expect(api.normalizeLineMessage("", 10)).toBe("");
   });
+
+  test("切り詰め位置がサロゲートペアの途中ならペアごと落とす", () => {
+    const { api } = loadGas();
+    // 9 a's + 😀 (2 code units) + b's: maxLen 11 gives limit 10, which
+    // would cut the emoji in half and leave a lone high surrogate.
+    const out = api.normalizeLineMessage("a".repeat(9) + "\u{1F600}" + "b".repeat(10), 11);
+    expect(out).toBe("a".repeat(9) + "…");
+    expect(out.length).toBe(10);
+  });
+
+  test("サロゲートペアが丸ごと収まる場合は残す", () => {
+    const { api } = loadGas();
+    // 8 a's + 😀 = 10 code units: the pair fits inside limit 10 entirely.
+    const out = api.normalizeLineMessage("a".repeat(8) + "\u{1F600}" + "b".repeat(10), 11);
+    expect(out).toBe("a".repeat(8) + "\u{1F600}" + "…");
+    expect(out.length).toBe(11);
+  });
 });
 
 describe("postToLineInChunks", () => {
