@@ -754,12 +754,22 @@ function postToLineInChunks(channelAccessToken, targetId, messages, sentIndexes)
 
 /**
  * Truncates a message to maxLen characters, ending it with an ellipsis.
+ * The cut never splits a surrogate pair: if it would leave a lone high
+ * surrogate at the end, that code unit is dropped too, so the result is
+ * always well-formed text (a title with an emoji at the boundary would
+ * otherwise produce a malformed string the LINE API can reject).
  */
 function normalizeLineMessage(message, maxLen) {
   if (!message) return "";
   if (message.length <= maxLen) return message;
   const ellipsis = "…";
-  const limit = Math.max(maxLen - ellipsis.length, 0);
+  let limit = Math.max(maxLen - ellipsis.length, 0);
+  if (limit > 0) {
+    const last = message.charCodeAt(limit - 1);
+    if (last >= 0xd800 && last <= 0xdbff) {
+      limit -= 1;
+    }
+  }
   return `${message.slice(0, limit)}${ellipsis}`;
 }
 
