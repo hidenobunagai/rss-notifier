@@ -942,3 +942,51 @@ describe("parseSeenIds / selectNewItems / mergeSeenIds", () => {
   });
 });
 
+describe("feed URL normalization", () => {
+  test("setFeedUrls trims and dedupes URLs, preserving first-seen order", () => {
+    const { api, get } = loadGas({ properties: {} });
+    api.setFeedUrls([" https://example.com/b ", "https://example.com/a", "https://example.com/b"]);
+    expect(JSON.parse(get("feedUrls"))).toEqual(["https://example.com/b", "https://example.com/a"]);
+    expect(api.getFeedUrls()).toEqual(["https://example.com/b", "https://example.com/a"]);
+  });
+
+  test("setFeedUrls rejects invalid entries instead of storing them", () => {
+    const { api, get } = loadGas({ properties: {} });
+    expect(() => api.setFeedUrls(["ftp://example.com/feed"])).toThrow("http(s)");
+    expect(() => api.setFeedUrls([""])).toThrow();
+    expect(() => api.setFeedUrls([42])).toThrow();
+    expect(() => api.setFeedUrls(["https://"])).toThrow("http(s)");
+    expect(get("feedUrls")).toBeUndefined();
+  });
+
+  test("getFeedUrls dedupes and drops invalid entries from a stored config", () => {
+    const stored = JSON.stringify([
+      "https://example.com/a",
+      " https://example.com/a ",
+      "ftp://example.com/bad",
+      42,
+      "",
+      "https://example.com/b",
+    ]);
+    const { api } = loadGas({ properties: { feedUrls: stored } });
+    expect(api.getFeedUrls()).toEqual(["https://example.com/a", "https://example.com/b"]);
+  });
+
+  test("normalizeFeedUrls in lenient mode drops non-array input", () => {
+    const { api } = loadGas();
+    expect(api.normalizeFeedUrls(undefined, false)).toEqual([]);
+    expect(api.normalizeFeedUrls("https://example.com/a", false)).toEqual([]);
+  });
+
+  test("a feed URL registered twice sends each article only once", () => {
+    const captured = [];
+    const root = rss(rawItemsFor(3));
+    const { api } = loadGas({
+      properties: { ...LINE_SETUP, feedUrls: JSON.stringify([FEED, " " + FEED + " ", FEED]) },
+      fetch: okFetch(captured),
+      root,
+    });
+    api.checkFeeds();
+    expect(sentTitles(captured)).toEqual(["A1", "A2", "A3"]);
+  });
+});
