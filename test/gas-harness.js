@@ -20,6 +20,9 @@ const EXPORTS = [
   "seenKey",
   "validateSetup",
   "resolveLink",
+  "setFeedUrls",
+  "getFeedUrls",
+  "normalizeFeedUrls",
 ];
 
 /**

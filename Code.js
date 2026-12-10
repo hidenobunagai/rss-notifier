@@ -352,6 +352,7 @@ function withScriptLock(label, fn) {
 }
 
 function notifyFeedsLocked(feedUrls) {
+  feedUrls = normalizeFeedUrls(feedUrls, false);
   const props = getScriptProperties();
   const errors = [];
   const pending = [];
@@ -869,8 +870,48 @@ function setFeedUrls(urls) {
   if (!Array.isArray(urls) || !urls.length) {
     throw new Error("urls は空でない配列で指定してください");
   }
-  getScriptProperties().setProperty(PROPERTY_FEED_URLS, JSON.stringify(urls));
-  Logger.log("feedUrls を登録しました: " + urls.join(", "));
+  const normalized = normalizeFeedUrls(urls, true);
+  if (!normalized.length) {
+    throw new Error("urls は空でない配列で指定してください");
+  }
+  getScriptProperties().setProperty(PROPERTY_FEED_URLS, JSON.stringify(normalized));
+  Logger.log("feedUrls を登録しました: " + normalized.join(", "));
+}
+
+/**
+ * Normalizes feed URLs: trims surrounding whitespace and collapses
+ * duplicates, keeping the first occurrence's order.
+ * In strict mode (setFeedUrls) any invalid entry throws, so a typo is
+ * reported at setup time instead of failing every run. In lenient mode
+ * (stored config, runtime input) invalid entries are dropped and logged,
+ * so one bad stored entry cannot block the other feeds. Collapsing
+ * duplicates matters: a duplicated feed URL would otherwise collect the
+ * same new items twice in one run (collection happens before delivery
+ * updates the read state) and send every article twice, wasting LINE quota.
+ * @param {any} urls
+ * @param {boolean} strict
+ * @returns {string[]}
+ */
+function normalizeFeedUrls(urls, strict) {
+  if (!Array.isArray(urls)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of urls) {
+    if (typeof raw !== "string" || !raw.trim()) {
+      if (strict) throw new Error("feed URL は空でない文字列で指定してください: " + String(raw));
+      continue;
+    }
+    const url = raw.trim();
+    if (!/^https?:\/\/\S+$/i.test(url)) {
+      if (strict) throw new Error("feed URL は http(s) URL で指定してください: " + url);
+      Logger.log("不正な feed URL をスキップしました: " + url);
+      continue;
+    }
+    if (seen.has(url)) continue;
+    seen.add(url);
+    out.push(url);
+  }
+  return out;
 }
 
 /** Reads the feed URL list from Script Properties. */
@@ -878,7 +919,7 @@ function getFeedUrls() {
   const raw = getScriptProperties().getProperty(PROPERTY_FEED_URLS) || "[]";
   try {
     const urls = JSON.parse(raw);
-    return Array.isArray(urls) ? urls : [];
+    return Array.isArray(urls) ? normalizeFeedUrls(urls, false) : [];
   } catch (e) {
     Logger.log("feedUrls の解析に失敗しました: " + e);
     return [];
