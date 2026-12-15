@@ -23,6 +23,7 @@ const EXPORTS = [
   "setFeedUrls",
   "getFeedUrls",
   "normalizeFeedUrls",
+  "retryAfterMs",
 ];
 
 /**

@@ -488,9 +488,8 @@ function fetchFeedResponse(feedUrl) {
     const code = res.getResponseCode();
     if (code < 400) return res;
     if ((code === 429 || code >= 500) && attempt < FEED_MAX_RETRIES) {
-      let waitMs = backoffMs;
-      const parsed = parseInt(getHeaderValue(res.getHeaders(), "Retry-After"), 10);
-      if (!Number.isNaN(parsed)) waitMs = Math.max(parsed, 0) * 1000;
+      const retryMs = retryAfterMs(res.getHeaders());
+      let waitMs = retryMs !== null ? retryMs : backoffMs;
       waitMs = Math.min(waitMs, FEED_MAX_RETRY_WAIT_MS);
       Logger.log(
         `フィード取得で一時エラー (${code})。${waitMs}ms 後にリトライ (${attempt}/${FEED_MAX_RETRIES}): ${feedUrl}`,
@@ -565,6 +564,30 @@ function getHeaderValue(headers, name) {
     if (key.toLowerCase() === lower) return String(headers[key]);
   }
   return "";
+}
+
+/**
+ * Interprets a Retry-After header as a wait in milliseconds.
+ * RFC 9110 allows two forms: delay-seconds ("120") and an HTTP-date
+ * ("Wed, 21 Oct 2015 07:28:00 GMT"). Servers and CDNs use the date form
+ * often; parsing it only as an integer yields NaN and the caller would
+ * fall back to a 1-2s backoff, ignoring the wait the server asked for and
+ * risking repeated 429 responses. A date in the past means "retry now".
+ * @param {Object<string, string>} headers
+ * @param {number} [nowMs] current time in ms (injectable for tests)
+ * @returns {number|null} wait in ms, or null when the header is absent/invalid
+ */
+function retryAfterMs(headers, nowMs) {
+  const raw = getHeaderValue(headers, "Retry-After").trim();
+  if (!raw) return null;
+  if (/^\d+$/.test(raw)) return parseInt(raw, 10) * 1000;
+  // Only the IMF-fixdate form ("Wed, 21 Oct 2015 07:28:00 GMT") is accepted
+  // as a date: a bare Date.parse would also parse strings like "-5".
+  if (!/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(raw)) return null;
+  const dateMs = Date.parse(raw);
+  if (isNaN(dateMs)) return null;
+  const now = typeof nowMs === "number" ? nowMs : Date.now();
+  return Math.max(dateMs - now, 0);
 }
 
 /**
@@ -826,9 +849,8 @@ function postToLine(channelAccessToken, targetId, messageTexts) {
     }
 
     if ((code === 429 || code >= 500) && attempt < LINE_MAX_RETRIES) {
-      let waitMs = backoffMs;
-      const parsed = parseInt(getHeaderValue(res.getHeaders(), "Retry-After"), 10);
-      if (!Number.isNaN(parsed)) waitMs = Math.max(parsed, 0) * 1000;
+      const retryMs = retryAfterMs(res.getHeaders());
+      let waitMs = retryMs !== null ? retryMs : backoffMs;
       // Cap the wait: a long sleep would push the run past Apps Script's
       // 6-minute limit and lose the read state of pushes already delivered.
       waitMs = Math.min(waitMs, LINE_MAX_RETRY_WAIT_MS);
