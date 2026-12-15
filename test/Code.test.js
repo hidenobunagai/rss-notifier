@@ -185,6 +185,73 @@ describe("fetchFeed retries", () => {
   });
 });
 
+describe("retryAfterMs", () => {
+  const NOW = Date.parse("Wed, 21 Oct 2026 07:28:00 GMT");
+
+  test("delay-seconds form is converted to milliseconds", () => {
+    const { api } = loadGas();
+    expect(api.retryAfterMs({ "Retry-After": "7" }, NOW)).toBe(7000);
+    expect(api.retryAfterMs({ "retry-after": "0" }, NOW)).toBe(0);
+    expect(api.retryAfterMs({ "Retry-After": " 12 " }, NOW)).toBe(12000);
+  });
+
+  test("HTTP-date form waits until that date, and a past date means retry now", () => {
+    const { api } = loadGas();
+    expect(api.retryAfterMs({ "Retry-After": "Wed, 21 Oct 2026 07:28:07 GMT" }, NOW)).toBe(7000);
+    expect(api.retryAfterMs({ "Retry-After": "Wed, 21 Oct 2026 07:27:00 GMT" }, NOW)).toBe(0);
+  });
+
+  test("absent or invalid values return null so the caller uses its backoff", () => {
+    const { api } = loadGas();
+    expect(api.retryAfterMs({}, NOW)).toBeNull();
+    expect(api.retryAfterMs({ "Retry-After": "" }, NOW)).toBeNull();
+    expect(api.retryAfterMs({ "Retry-After": "soon" }, NOW)).toBeNull();
+    expect(api.retryAfterMs({ "Retry-After": "-5" }, NOW)).toBeNull();
+  });
+
+  test("a feed 429 with an HTTP-date Retry-After waits until that date (capped behaviour preserved)", () => {
+    const respond = (code, headers = {}) => ({
+      getResponseCode: () => code,
+      getContentText: () => "",
+      getHeaders: () => headers,
+    });
+    const steps = [respond(429, { "Retry-After": new Date(Date.now() + 7000).toUTCString() }), respond(200)];
+    const calls = [];
+    const scripted = () => {
+      calls.push(1);
+      const next = steps.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    };
+    const { api, sleeps } = loadGas({ root: rss([]), fetch: scripted });
+    api.fetchFeedItems(FEED);
+    expect(calls.length).toBe(2);
+    expect(sleeps.length).toBe(1);
+    // HTTP-date has one-second precision, so allow truncation slack
+    expect(sleeps[0]).toBeGreaterThanOrEqual(5000);
+    expect(sleeps[0]).toBeLessThanOrEqual(7000);
+  });
+
+  test("a LINE 429 with an HTTP-date Retry-After waits until that date", () => {
+    const respond = (code, headers = {}) => ({
+      getResponseCode: () => code,
+      getContentText: () => "",
+      getHeaders: () => headers,
+    });
+    const codes = [respond(429, { "Retry-After": new Date(Date.now() + 7000).toUTCString() }), respond(200)];
+    const scripted = () => {
+      const next = codes.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    };
+    const { api, sleeps } = loadGas({ fetch: scripted });
+    api.postToLineInChunks("token", "target", ["hello"], []);
+    expect(sleeps.length).toBe(1);
+    expect(sleeps[0]).toBeGreaterThanOrEqual(5000);
+    expect(sleeps[0]).toBeLessThanOrEqual(7000);
+  });
+});
+
 describe("safeParseDate", () => {
   test("未指定・空文字・解析不能は 1970-01-01 (Date(0))", () => {
     const { api } = loadGas();
