@@ -769,7 +769,7 @@ describe("validateSetup", () => {
     expect(loadGas({ properties: LINE_SETUP, triggers: ["checkFeeds"] }).api.validateSetup()).toEqual({
       ready: true,
       warnings: [],
-      config: { feedUrls: [FEED], lineConfigured: true, ntfyConfigured: false, deliveryChannel: "line", triggerInstalled: true },
+      config: { feedUrls: [FEED], lineConfigured: true, ntfyConfigured: false, ntfyBaseUrl: "https://ntfy.sh", deliveryChannel: "line", triggerInstalled: true },
     });
     const missing = loadGas({ properties: LINE_SETUP, triggers: ["otherFunction"] }).api.validateSetup();
     expect(missing.ready).toBe(false);
@@ -1212,5 +1212,67 @@ describe("ntfy delivery channel", () => {
     expect(result.ready).toBe(true);
     expect(result.config.ntfyConfigured).toBe(true);
     expect(result.config.deliveryChannel).toBe("ntfy");
+  });
+});
+
+describe("self-hosted ntfy server", () => {
+  test("posts go to the configured base URL with the access token", () => {
+    const captured = [];
+    const { api } = loadGas({ fetch: okFetch(captured) });
+    api.postToNtfyInChunks("my-topic", ["hello"], [], [], {
+      baseUrl: "https://ntfy.example.com/",
+      authToken: "tk_test123",
+    });
+    expect(captured.length).toBe(1);
+    expect(captured[0].url).toBe("https://ntfy.example.com/");
+    expect(captured[0].params.headers.Authorization).toBe("Bearer tk_test123");
+    expect(JSON.parse(captured[0].params.payload).topic).toBe("my-topic");
+  });
+
+  test("without a token no Authorization header is sent", () => {
+    const captured = [];
+    const { api } = loadGas({ fetch: okFetch(captured) });
+    api.postToNtfyInChunks("my-topic", ["hello"], [], [], { baseUrl: "https://ntfy.example.com" });
+    expect(captured[0].params.headers).toBeUndefined();
+  });
+
+  test("processFeed delivers to the configured server end to end", () => {
+    const captured = [];
+    const root = rss(rawItemsFor(2));
+    const { api } = loadGas({
+      properties: {
+        ...LINE_SETUP,
+        ntfyTopic: "test-topic",
+        ntfyBaseUrl: "https://ntfy.example.com",
+        ntfyAuthToken: "tk_test123",
+      },
+      fetch: okFetch(captured),
+      root,
+    });
+    api.processFeed(FEED);
+    const posts = captured.filter((c) => c.url === "https://ntfy.example.com/");
+    expect(posts.length).toBe(1);
+    expect(posts[0].params.headers.Authorization).toBe("Bearer tk_test123");
+    expect(captured.filter((c) => c.url === "https://ntfy.sh/")).toEqual([]);
+  });
+
+  test("setNtfyServer validates and stores; clearNtfyServer removes", () => {
+    const { api, get } = loadGas();
+    api.setNtfyServer("https://ntfy.example.com/", "tk_test123");
+    expect(get("ntfyBaseUrl")).toBe("https://ntfy.example.com");
+    expect(get("ntfyAuthToken")).toBe("tk_test123");
+    expect(() => api.setNtfyServer("http://insecure.example.com")).toThrow();
+    expect(() => api.setNtfyServer("")).toThrow();
+    api.clearNtfyServer();
+    expect(get("ntfyBaseUrl")).toBeUndefined();
+    expect(get("ntfyAuthToken")).toBeUndefined();
+  });
+
+  test("validateSetup reports the configured server", () => {
+    const result = loadGas({
+      properties: { ...LINE_SETUP, ntfyTopic: "test-topic", ntfyBaseUrl: "https://ntfy.example.com" },
+      triggers: ["checkFeeds"],
+    }).api.validateSetup();
+    expect(result.config.ntfyBaseUrl).toBe("https://ntfy.example.com");
   });
 });

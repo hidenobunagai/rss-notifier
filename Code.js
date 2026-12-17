@@ -9,6 +9,8 @@
 //   2. Set a delivery channel:
 //      - ntfy: run setNtfyTopic('<NTFY_TOPIC>') and subscribe to that topic
 //        in the ntfy app. While a topic is set, ntfy takes precedence.
+//        For a self-hosted server, also run
+//        setNtfyServer('https://your-server.example', '<ACCESS_TOKEN>').
 //      - LINE: run setLineChannelAccessToken('<LINE_CHANNEL_ACCESS_TOKEN>')
 //        and setLineTargetId('<LINE_TARGET_ID>')
 //   3. Run createTimeTrigger()
@@ -18,6 +20,8 @@
 const PROPERTY_LINE_CHANNEL_ACCESS_TOKEN = "lineChannelAccessToken";
 const PROPERTY_LINE_TARGET_ID = "lineTargetId";
 const PROPERTY_NTFY_TOPIC = "ntfyTopic";
+const PROPERTY_NTFY_BASE_URL = "ntfyBaseUrl";
+const PROPERTY_NTFY_AUTH_TOKEN = "ntfyAuthToken";
 // Legacy: lastSeen:<feedUrl> = ISO date watermark from before ID-based read state.
 // Only read once to migrate to seenIds, then deleted; never written.
 const PROPERTY_LAST_SEEN_PREFIX = "lastSeen:";
@@ -442,12 +446,10 @@ function deliverItems(props, pending) {
   const sentIndexes = [];
   try {
     if (ntfyTopic) {
-      postToNtfyInChunks(
-        ntfyTopic,
-        messages,
-        sentIndexes,
-        owners.map((owner) => owner.item.link || ""),
-      );
+      postToNtfyInChunks(ntfyTopic, messages, sentIndexes, owners.map((owner) => owner.item.link || ""), {
+        baseUrl: (props.getProperty(PROPERTY_NTFY_BASE_URL) || "").trim() || NTFY_BASE_URL,
+        authToken: (props.getProperty(PROPERTY_NTFY_AUTH_TOKEN) || "").trim(),
+      });
     } else {
       postToLineInChunks(lineToken, lineTargetId, messages, sentIndexes);
     }
@@ -896,8 +898,11 @@ function postToLine(channelAccessToken, targetId, messageTexts) {
  * @param {string[]} messages one notification text per article
  * @param {number[][]} sentIndexes receives one array of article indexes per successful post
  * @param {string[]} links links[i] is the article link for messages[i] (may be empty)
+ * @param {{baseUrl?: string, authToken?: string}} server target server; defaults to ntfy.sh without auth
  */
-function postToNtfyInChunks(topic, messages, sentIndexes, links = []) {
+function postToNtfyInChunks(topic, messages, sentIndexes, links = [], server = {}) {
+  const baseUrl = (server.baseUrl || NTFY_BASE_URL).replace(/\/+$/, "");
+  const authToken = server.authToken || "";
   const sep = "\n\n";
   const chunks = [];
   const chunkIndexes = []; // chunkIndexes[n] = article indexes packed into chunks[n]
@@ -930,7 +935,7 @@ function postToNtfyInChunks(topic, messages, sentIndexes, links = []) {
     if (i > 0) Utilities.sleep(NTFY_CHUNK_INTERVAL_MS);
     const indexes = chunkIndexes[i];
     const click = indexes.length === 1 ? links[indexes[0]] || "" : "";
-    postToNtfy(topic, chunks[i], click);
+    postToNtfy(topic, chunks[i], click, baseUrl, authToken);
     sentIndexes.push(indexes.slice()); // recorded only once the post succeeded
   }
 }
@@ -994,8 +999,10 @@ function truncateToUtf8Bytes(text, maxBytes) {
  * @param {string} topic ntfy topic name
  * @param {string} messageText notification body
  * @param {string} click URL opened when the notification is tapped (may be empty)
+ * @param {string} baseUrl server base URL (no trailing slash)
+ * @param {string} authToken access token for the server (may be empty)
  */
-function postToNtfy(topic, messageText, click) {
+function postToNtfy(topic, messageText, click, baseUrl = NTFY_BASE_URL, authToken = "") {
   const payload = { topic: topic, title: "RSS 更新", message: messageText, tags: ["rss"] };
   if (click) payload.click = click;
   const params = {
@@ -1004,12 +1011,13 @@ function postToNtfy(topic, messageText, click) {
     payload: JSON.stringify(payload),
     muteHttpExceptions: true,
   };
+  if (authToken) params.headers = { Authorization: "Bearer " + authToken };
 
   for (let attempt = 1; attempt <= NTFY_MAX_RETRIES; attempt++) {
     const backoffMs = NTFY_CHUNK_INTERVAL_MS * Math.pow(2, attempt - 1);
     let res;
     try {
-      res = UrlFetchApp.fetch(NTFY_BASE_URL + "/", params);
+      res = UrlFetchApp.fetch(baseUrl + "/", params);
     } catch (e) {
       // Network error or timeout: retry like a temporary server error
       if (attempt < NTFY_MAX_RETRIES) {
@@ -1071,16 +1079,51 @@ function clearNtfyTopic() {
 
 /** Sends a test notification to the configured ntfy topic. */
 function sendNtfyTest() {
-  const topic = (getScriptProperties().getProperty(PROPERTY_NTFY_TOPIC) || "").trim();
+  const props = getScriptProperties();
+  const topic = (props.getProperty(PROPERTY_NTFY_TOPIC) || "").trim();
   if (!topic) {
     throw new Error("ntfy トピックが未設定です。setNtfyTopic(...) を先に実行してください。");
   }
+  const baseUrl = (props.getProperty(PROPERTY_NTFY_BASE_URL) || "").trim() || NTFY_BASE_URL;
+  const authToken = (props.getProperty(PROPERTY_NTFY_AUTH_TOKEN) || "").trim();
   postToNtfy(
     topic,
     "RSS Notifier のテスト通知です。この通知が届いていれば、ntfy 配信は正常に動いています。",
     "",
+    baseUrl.replace(/\/+$/, ""),
+    authToken,
   );
   Logger.log("ntfy テスト通知を送信しました。");
+}
+
+/**
+ * Saves a self-hosted ntfy server to Script Properties. The auth token is
+ * optional; pass the access token (tk_...) issued for the publishing user.
+ * Needed because the public ntfy.sh rate-limits by sender IP, and Apps
+ * Script egress IPs are shared with every other Apps Script user, so the
+ * free daily quota is typically already exhausted by strangers.
+ */
+function setNtfyServer(baseUrl, authToken) {
+  if (!baseUrl || typeof baseUrl !== "string" || !/^https:\/\/\S+$/i.test(baseUrl.trim())) {
+    throw new Error("サーバーURLは https:// で始まる URL で指定してください");
+  }
+  const props = getScriptProperties();
+  props.setProperty(PROPERTY_NTFY_BASE_URL, baseUrl.trim().replace(/\/+$/, ""));
+  if (authToken) {
+    if (typeof authToken !== "string") {
+      throw new Error("アクセストークンは文字列で指定してください");
+    }
+    props.setProperty(PROPERTY_NTFY_AUTH_TOKEN, authToken.trim());
+  }
+  Logger.log("ntfy サーバーを設定しました。");
+}
+
+/** Removes the self-hosted ntfy server settings, returning to ntfy.sh without auth. */
+function clearNtfyServer() {
+  const props = getScriptProperties();
+  props.deleteProperty(PROPERTY_NTFY_BASE_URL);
+  props.deleteProperty(PROPERTY_NTFY_AUTH_TOKEN);
+  Logger.log("ntfy サーバー設定を削除しました。");
 }
 
 /** Saves the LINE Messaging API channel access token to Script Properties. */
@@ -1221,6 +1264,7 @@ function validateSetup() {
   const lineTarget = getScriptProperties().getProperty(PROPERTY_LINE_TARGET_ID);
   config.lineConfigured = !!(lineToken && lineTarget);
   config.ntfyConfigured = !!getScriptProperties().getProperty(PROPERTY_NTFY_TOPIC);
+  config.ntfyBaseUrl = (getScriptProperties().getProperty(PROPERTY_NTFY_BASE_URL) || "").trim() || NTFY_BASE_URL;
   config.deliveryChannel = config.ntfyConfigured ? "ntfy" : config.lineConfigured ? "line" : "none";
 
   if (config.deliveryChannel === "none") {

@@ -105,6 +105,8 @@ Run `validateSetup()` afterwards: it reports missing feeds, delivery settings or
 | `setNtfyTopic(topic)`              | Save ntfy Topic to Script Properties (delivery switches to ntfy) |
 | `clearNtfyTopic()`                 | Remove the ntfy Topic (delivery falls back to LINE)              |
 | `sendNtfyTest()`                   | Send a test notification to the configured ntfy topic            |
+| `setNtfyServer(baseUrl, authToken)` | Save a self-hosted ntfy server URL and optional access token     |
+| `clearNtfyServer()`                | Remove the self-hosted server settings (back to ntfy.sh, no auth) |
 | `setLineChannelAccessToken(token)` | Save LINE Channel Access Token to Script Properties              |
 | `setLineTargetId(id)`              | Save LINE Target ID (User/Group/Room) to Script Properties       |
 | `setFeedUrls(urls)`                | Save list of feed URLs to Script Properties                      |
@@ -129,7 +131,7 @@ Run `validateSetup()` afterwards: it reports missing feeds, delivery settings or
 
 - The public ntfy.sh server is free; its limits are per sender (250 messages/day per IP, 4,096-byte messages). This notifier batches articles and splits by byte size, so a typical day uses a handful of posts.
 - Notifications are cached only briefly on the public server (~12 hours) and there is no chat-style history; ntfy is a notification channel, not an archive.
-- Self-hosting ntfy works too: change `NTFY_BASE_URL` in `Code.js` to your server.
+- Self-hosting ntfy works too — and is the recommended setup for Apps Script senders: the public server rate-limits by sender IP, and Apps Script egress IPs are shared with every other Apps Script user, so the free daily quota is usually already exhausted. Point the notifier at your server with `setNtfyServer("https://your-server.example", "tk_...")` (the token is optional, for servers that require auth).
 
 ---
 
