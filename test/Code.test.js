@@ -769,7 +769,7 @@ describe("validateSetup", () => {
     expect(loadGas({ properties: LINE_SETUP, triggers: ["checkFeeds"] }).api.validateSetup()).toEqual({
       ready: true,
       warnings: [],
-      config: { feedUrls: [FEED], lineConfigured: true, triggerInstalled: true },
+      config: { feedUrls: [FEED], lineConfigured: true, ntfyConfigured: false, deliveryChannel: "line", triggerInstalled: true },
     });
     const missing = loadGas({ properties: LINE_SETUP, triggers: ["otherFunction"] }).api.validateSetup();
     expect(missing.ready).toBe(false);
@@ -1055,5 +1055,162 @@ describe("feed URL normalization", () => {
     });
     api.checkFeeds();
     expect(sentTitles(captured)).toEqual(["A1", "A2", "A3"]);
+  });
+});
+
+describe("utf8ByteLength / truncateToUtf8Bytes", () => {
+  test("counts UTF-8 bytes, with a surrogate pair as 4", () => {
+    const { api } = loadGas();
+    expect(api.utf8ByteLength("abc")).toBe(3);
+    expect(api.utf8ByteLength("あ")).toBe(3);
+    expect(api.utf8ByteLength("é")).toBe(2);
+    expect(api.utf8ByteLength("\u{1F600}")).toBe(4);
+    expect(api.utf8ByteLength("")).toBe(0);
+  });
+
+  test("truncates to the byte budget and ends with an ellipsis", () => {
+    const { api } = loadGas();
+    const out = api.truncateToUtf8Bytes("あ".repeat(2000), 4096);
+    expect(api.utf8ByteLength(out)).toBeLessThanOrEqual(4096);
+    expect(out.endsWith("…")).toBe(true);
+    expect(api.truncateToUtf8Bytes("短い", 4096)).toBe("短い");
+    expect(api.truncateToUtf8Bytes("", 4096)).toBe("");
+  });
+
+  test("never splits a surrogate pair at the cut", () => {
+    const { api } = loadGas();
+    // 2-byte budget left after the ellipsis reserve: the emoji (4 bytes) cannot fit whole
+    const out = api.truncateToUtf8Bytes("ab" + "\u{1F600}" + "c".repeat(10), 5);
+    expect(out).toBe("ab…");
+    expect(api.utf8ByteLength(out)).toBeLessThanOrEqual(5);
+  });
+});
+
+describe("postToNtfyInChunks", () => {
+  const ntfyPosts = (captured) =>
+    captured.filter((c) => c.url === "https://ntfy.sh/").map((c) => JSON.parse(c.params.payload));
+
+  test("posts JSON with topic, title and message, and records sent indexes", () => {
+    const captured = [];
+    const { api } = loadGas({ fetch: okFetch(captured) });
+    const sentIndexes = [];
+    api.postToNtfyInChunks("my-topic", ["hello", "world"], sentIndexes, ["https://example.com/1", "https://example.com/2"]);
+    const posts = ntfyPosts(captured);
+    expect(posts.length).toBe(1); // small messages are packed into one post
+    expect(posts[0].topic).toBe("my-topic");
+    expect(posts[0].title).toBe("RSS 更新");
+    expect(posts[0].message).toBe("hello\n\nworld");
+    expect(posts[0].click).toBeUndefined(); // a multi-article chunk has no single click target
+    expect(sentIndexes).toEqual([[0, 1]]);
+  });
+
+  test("a single-article chunk carries the article link as its click target", () => {
+    const captured = [];
+    const { api } = loadGas({ fetch: okFetch(captured) });
+    api.postToNtfyInChunks("my-topic", ["only one"], [], ["https://example.com/a"]);
+    expect(ntfyPosts(captured)[0].click).toBe("https://example.com/a");
+  });
+
+  test("chunks stay within the 4096-byte limit even for Japanese text", () => {
+    const captured = [];
+    const { api } = loadGas({ fetch: okFetch(captured) });
+    const messages = ["あ".repeat(1000), "い".repeat(1000), "う".repeat(1000)]; // 3000 bytes each
+    const sentIndexes = [];
+    api.postToNtfyInChunks("my-topic", messages, sentIndexes, []);
+    const posts = ntfyPosts(captured);
+    expect(posts.length).toBe(3); // two messages never fit one chunk
+    for (const p of posts) expect(new TextEncoder().encode(p.message).length).toBeLessThanOrEqual(4096);
+    expect(sentIndexes).toEqual([[0], [1], [2]]);
+  });
+
+  test("a single oversize message is truncated to the byte limit", () => {
+    const captured = [];
+    const { api } = loadGas({ fetch: okFetch(captured) });
+    api.postToNtfyInChunks("my-topic", ["あ".repeat(2000)], [], []); // 6000 bytes
+    const posts = ntfyPosts(captured);
+    expect(posts.length).toBe(1);
+    expect(new TextEncoder().encode(posts[0].message).length).toBeLessThanOrEqual(4096);
+    expect(posts[0].message.endsWith("…")).toBe(true);
+  });
+
+  test("5xx is retried with backoff; 400 throws without a retry", () => {
+    const respond = (code) => ({ getResponseCode: () => code, getContentText: () => "", getHeaders: () => ({}) });
+    const codes = [500, 200];
+    const { api, sleeps } = loadGas({ fetch: () => respond(codes.shift()) });
+    api.postToNtfyInChunks("my-topic", ["hello"], []);
+    expect(sleeps).toEqual([1000]);
+
+    let calls = 0;
+    const failing = loadGas({
+      fetch: () => {
+        calls++;
+        return respond(400);
+      },
+    });
+    expect(() => failing.api.postToNtfyInChunks("my-topic", ["hello"], [])).toThrow("(400)");
+    expect(calls).toBe(1);
+  });
+});
+
+describe("ntfy delivery channel", () => {
+  const ntfyTitles = (captured) =>
+    captured
+      .filter((c) => c.url === "https://ntfy.sh/")
+      .flatMap((c) => [...JSON.parse(c.params.payload).message.matchAll(/- タイトル: (.+)$/gm)].map((m) => m[1]));
+
+  test("ntfy takes precedence over LINE when a topic is set", () => {
+    const captured = [];
+    const root = rss(rawItemsFor(3));
+    const { api } = loadGas({
+      properties: { ...LINE_SETUP, ntfyTopic: "test-topic" },
+      fetch: okFetch(captured),
+      root,
+    });
+    api.processFeed(FEED);
+    expect(ntfyTitles(captured)).toEqual(["A1", "A2", "A3"]);
+    expect(sentTitles(captured)).toEqual([]); // nothing goes to LINE
+  });
+
+  test("clearNtfyTopic falls back to LINE", () => {
+    const captured = [];
+    const root = rss(rawItemsFor(2));
+    const { api, get } = loadGas({
+      properties: { ...LINE_SETUP, ntfyTopic: "test-topic" },
+      fetch: okFetch(captured),
+      root,
+    });
+    api.clearNtfyTopic();
+    expect(get("ntfyTopic")).toBeUndefined();
+    api.processFeed(FEED);
+    expect(sentTitles(captured)).toEqual(["A1", "A2"]);
+    expect(ntfyTitles(captured)).toEqual([]);
+  });
+
+  test("setNtfyTopic validates the topic name", () => {
+    const { api, get } = loadGas();
+    api.setNtfyTopic("rss-family-abc123");
+    expect(get("ntfyTopic")).toBe("rss-family-abc123");
+    expect(() => api.setNtfyTopic("bad topic!")).toThrow();
+    expect(() => api.setNtfyTopic("")).toThrow();
+  });
+
+  test("sendNtfyTest posts a test message to the configured topic", () => {
+    const captured = [];
+    const { api } = loadGas({ properties: { ntfyTopic: "test-topic" }, fetch: okFetch(captured) });
+    api.sendNtfyTest();
+    const posts = captured.filter((c) => c.url === "https://ntfy.sh/");
+    expect(posts.length).toBe(1);
+    expect(JSON.parse(posts[0].params.payload).topic).toBe("test-topic");
+    expect(JSON.parse(posts[0].params.payload).message).toContain("テスト通知");
+  });
+
+  test("validateSetup reports ntfy as the active channel when a topic is set", () => {
+    const result = loadGas({
+      properties: { ...LINE_SETUP, ntfyTopic: "test-topic" },
+      triggers: ["checkFeeds"],
+    }).api.validateSetup();
+    expect(result.ready).toBe(true);
+    expect(result.config.ntfyConfigured).toBe(true);
+    expect(result.config.deliveryChannel).toBe("ntfy");
   });
 });

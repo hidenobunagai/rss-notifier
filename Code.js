@@ -1,19 +1,23 @@
-// RSS -> LINE notifier (Google Apps Script)
-// - Detects new feed articles and posts them through the LINE Messaging API.
+// RSS notifier (Google Apps Script)
+// - Detects new feed articles and notifies them via ntfy (preferred) or LINE.
 // - Caps articles per run so a burst of updates does not flood the chat.
 // - Keeps the read state in Script Properties.
 
 // ===== Settings =====
 // First-time setup:
-//   1. Run setLineChannelAccessToken('<LINE_CHANNEL_ACCESS_TOKEN>')
-//   2. Run setLineTargetId('<LINE_TARGET_ID>')
-//   3. Run setFeedUrls(['https://example.com/feed', ...])
-//   4. Run createTimeTrigger()
+//   1. Run setFeedUrls(['https://example.com/feed', ...])
+//   2. Set a delivery channel:
+//      - ntfy: run setNtfyTopic('<NTFY_TOPIC>') and subscribe to that topic
+//        in the ntfy app. While a topic is set, ntfy takes precedence.
+//      - LINE: run setLineChannelAccessToken('<LINE_CHANNEL_ACCESS_TOKEN>')
+//        and setLineTargetId('<LINE_TARGET_ID>')
+//   3. Run createTimeTrigger()
 // A newly added feed's existing articles are marked read on its first check,
 // so only later articles are notified. markCurrentAsRead() resets every feed
 // to "all current articles read" (it also drops articles still waiting to be sent).
 const PROPERTY_LINE_CHANNEL_ACCESS_TOKEN = "lineChannelAccessToken";
 const PROPERTY_LINE_TARGET_ID = "lineTargetId";
+const PROPERTY_NTFY_TOPIC = "ntfyTopic";
 // Legacy: lastSeen:<feedUrl> = ISO date watermark from before ID-based read state.
 // Only read once to migrate to seenIds, then deleted; never written.
 const PROPERTY_LAST_SEEN_PREFIX = "lastSeen:";
@@ -34,6 +38,12 @@ const LINE_MAX_TEXT_LENGTH = 5000; // max characters per text message
 const LINE_MAX_MESSAGES_PER_PUSH = 5; // max messages per push
 const LINE_CHUNK_INTERVAL_MS = 1000; // pause between pushes, and the base retry backoff (ms)
 const LINE_MAX_RETRY_WAIT_MS = 30 * 1000; // upper bound for one retry wait, even with Retry-After
+// ntfy (https://ntfy.sh) — JSON publishing via POST to the base URL
+const NTFY_BASE_URL = "https://ntfy.sh";
+const NTFY_MAX_MESSAGE_BYTES = 4096; // per-message size limit on ntfy.sh, in UTF-8 bytes
+const NTFY_MAX_RETRIES = 3;
+const NTFY_CHUNK_INTERVAL_MS = 1000; // pause between posts, and the base retry backoff (ms)
+const NTFY_MAX_RETRY_WAIT_MS = 30 * 1000; // upper bound for one retry wait, even with Retry-After
 const FEED_MAX_RETRIES = 3; // attempts per feed fetch (429 / 5xx / network errors only)
 const FEED_MAX_RETRY_WAIT_MS = 30 * 1000; // upper bound for one feed retry wait, even with Retry-After
 const LOCK_WAIT_MS = 30 * 1000; // how long a run waits for an overlapping run to finish
@@ -324,8 +334,8 @@ function processFeed(feedUrl) {
 
 /**
  * Collects new items from every feed and delivers them together, so one run
- * costs one LINE push (up to LINE_MAX_MESSAGES_PER_PUSH text bubbles) instead
- * of one push per feed. Errors are collected and thrown at the end so the
+ * sends one batched notification instead of one per feed. Errors are
+ * collected and thrown at the end so the
  * trigger run is marked failed and Apps Script emails the owner.
  * @param {string[]} feedUrls
  */
@@ -409,11 +419,12 @@ function collectNewItems(props, feedUrl) {
  * items unread for the next run). Rethrows the send error after saving.
  */
 function deliverItems(props, pending) {
+  const ntfyTopic = (props.getProperty(PROPERTY_NTFY_TOPIC) || "").trim();
   const lineToken = (props.getProperty(PROPERTY_LINE_CHANNEL_ACCESS_TOKEN) || "").trim();
   const lineTargetId = (props.getProperty(PROPERTY_LINE_TARGET_ID) || "").trim();
-  if (!lineToken || !lineTargetId) {
+  if (!ntfyTopic && (!lineToken || !lineTargetId)) {
     throw new Error(
-      "通知先が未設定です。setLineChannelAccessToken(...) + setLineTargetId(...) を先に実行してください。",
+      "通知先が未設定です。setNtfyTopic(...) か、setLineChannelAccessToken(...) + setLineTargetId(...) を先に実行してください。",
     );
   }
 
@@ -430,7 +441,16 @@ function deliverItems(props, pending) {
   let sendError = null;
   const sentIndexes = [];
   try {
-    postToLineInChunks(lineToken, lineTargetId, messages, sentIndexes);
+    if (ntfyTopic) {
+      postToNtfyInChunks(
+        ntfyTopic,
+        messages,
+        sentIndexes,
+        owners.map((owner) => owner.item.link || ""),
+      );
+    } else {
+      postToLineInChunks(lineToken, lineTargetId, messages, sentIndexes);
+    }
   } catch (e) {
     sendError = e; // rethrown after the delivered part is saved as read
   }
@@ -863,7 +883,205 @@ function postToLine(channelAccessToken, targetId, messageTexts) {
   }
 }
 
+/**
+ * Packs messages into chunks of at most NTFY_MAX_MESSAGE_BYTES (UTF-8 bytes)
+ * and posts them to ntfy, one POST per chunk. A chunk that carries exactly
+ * one article gets that article's link as the notification's click target,
+ * so tapping the notification opens the article.
+ * After each successful post, the indexes (into `messages`) of the articles
+ * it carried are appended to the caller's `sentIndexes`, so the caller knows
+ * what was delivered even when a later post throws (same contract as
+ * postToLineInChunks).
+ * @param {string} topic ntfy topic name
+ * @param {string[]} messages one notification text per article
+ * @param {number[][]} sentIndexes receives one array of article indexes per successful post
+ * @param {string[]} links links[i] is the article link for messages[i] (may be empty)
+ */
+function postToNtfyInChunks(topic, messages, sentIndexes, links = []) {
+  const sep = "\n\n";
+  const chunks = [];
+  const chunkIndexes = []; // chunkIndexes[n] = article indexes packed into chunks[n]
+  let buffer = "";
+  let bufferIndexes = [];
+  for (let index = 0; index < messages.length; index++) {
+    const msg = truncateToUtf8Bytes(messages[index], NTFY_MAX_MESSAGE_BYTES);
+    if (!msg) continue;
+
+    const joined = buffer ? buffer + sep + msg : msg;
+    // start a new chunk when this message would exceed the byte limit
+    if (utf8ByteLength(joined) > NTFY_MAX_MESSAGE_BYTES) {
+      if (buffer) {
+        chunks.push(buffer);
+        chunkIndexes.push(bufferIndexes);
+      }
+      buffer = msg;
+      bufferIndexes = [index];
+    } else {
+      buffer = joined;
+      bufferIndexes.push(index);
+    }
+  }
+  if (buffer) {
+    chunks.push(buffer);
+    chunkIndexes.push(bufferIndexes);
+  }
+
+  for (let i = 0; i < chunks.length; i++) {
+    if (i > 0) Utilities.sleep(NTFY_CHUNK_INTERVAL_MS);
+    const indexes = chunkIndexes[i];
+    const click = indexes.length === 1 ? links[indexes[0]] || "" : "";
+    postToNtfy(topic, chunks[i], click);
+    sentIndexes.push(indexes.slice()); // recorded only once the post succeeded
+  }
+}
+
+/** Length of a string in UTF-8 bytes (a surrogate pair counts as 4). */
+function utf8ByteLength(text) {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i++; // skip the low surrogate
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+/**
+ * Truncates a message so its UTF-8 length is at most maxBytes, ending it
+ * with an ellipsis. The cut never splits a surrogate pair.
+ */
+function truncateToUtf8Bytes(text, maxBytes) {
+  if (!text) return "";
+  if (utf8ByteLength(text) <= maxBytes) return text;
+  const ellipsis = "…"; // 3 bytes in UTF-8
+  const budget = Math.max(maxBytes - utf8ByteLength(ellipsis), 0);
+  let bytes = 0;
+  let end = 0;
+  while (end < text.length) {
+    const code = text.charCodeAt(end);
+    let size;
+    let width = 1;
+    if (code < 0x80) {
+      size = 1;
+    } else if (code < 0x800) {
+      size = 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      size = 4;
+      width = 2;
+    } else {
+      size = 3;
+    }
+    if (bytes + size > budget) break;
+    bytes += size;
+    end += width;
+  }
+  return text.slice(0, end) + ellipsis;
+}
+
+/**
+ * Posts one message to ntfy using JSON publishing (a POST to the base URL
+ * with a JSON body), which keeps Japanese titles out of HTTP headers.
+ * 5xx, 429 and network errors are retried with exponential backoff (or the
+ * Retry-After header), mirroring postToLine.
+ * @param {string} topic ntfy topic name
+ * @param {string} messageText notification body
+ * @param {string} click URL opened when the notification is tapped (may be empty)
+ */
+function postToNtfy(topic, messageText, click) {
+  const payload = { topic: topic, title: "RSS 更新", message: messageText, tags: ["rss"] };
+  if (click) payload.click = click;
+  const params = {
+    method: "post",
+    contentType: "application/json",
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true,
+  };
+
+  for (let attempt = 1; attempt <= NTFY_MAX_RETRIES; attempt++) {
+    const backoffMs = NTFY_CHUNK_INTERVAL_MS * Math.pow(2, attempt - 1);
+    let res;
+    try {
+      res = UrlFetchApp.fetch(NTFY_BASE_URL + "/", params);
+    } catch (e) {
+      // Network error or timeout: retry like a temporary server error
+      if (attempt < NTFY_MAX_RETRIES) {
+        Logger.log(
+          `ntfy 通信エラー。${backoffMs}ms 後にリトライ (${attempt}/${NTFY_MAX_RETRIES}): ${e}`,
+        );
+        Utilities.sleep(backoffMs);
+        continue;
+      }
+      throw e;
+    }
+    const code = res.getResponseCode();
+    if (code >= 200 && code < 300) return;
+
+    // 400 / 401 / 403 / 404 will not succeed on retry
+    if (code === 400 || code === 401 || code === 403 || code === 404) {
+      throw new Error(
+        `ntfy リクエストエラー (${code}): ${res.getContentText()} - トピック名を確認してください`,
+      );
+    }
+
+    if ((code === 429 || code >= 500) && attempt < NTFY_MAX_RETRIES) {
+      const retryMs = retryAfterMs(res.getHeaders());
+      let waitMs = retryMs !== null ? retryMs : backoffMs;
+      // Cap the wait: a long sleep would push the run past Apps Script's
+      // 6-minute limit and lose the read state of posts already delivered.
+      waitMs = Math.min(waitMs, NTFY_MAX_RETRY_WAIT_MS);
+      Logger.log(
+        `ntfy 一時エラー (${code})。${waitMs}ms 後にリトライ (${attempt}/${NTFY_MAX_RETRIES})`,
+      );
+      Utilities.sleep(waitMs);
+      continue;
+    }
+
+    throw new Error(`ntfy 送信エラー (${code}): ${res.getContentText()}`);
+  }
+}
+
 // ===== Utilities =====
+
+/**
+ * Saves the ntfy topic to Script Properties. While a topic is set, delivery
+ * goes to ntfy instead of LINE. Anyone who knows the topic can read and
+ * post to it, so use a long, unguessable name.
+ */
+function setNtfyTopic(topic) {
+  if (!topic || typeof topic !== "string" || !/^[A-Za-z0-9_-]+$/.test(topic.trim())) {
+    throw new Error("トピックは英数字・ハイフン・アンダースコアで指定してください");
+  }
+  getScriptProperties().setProperty(PROPERTY_NTFY_TOPIC, topic.trim());
+  Logger.log("ntfy トピックを登録しました。");
+}
+
+/** Removes the ntfy topic from Script Properties, falling back to LINE delivery. */
+function clearNtfyTopic() {
+  getScriptProperties().deleteProperty(PROPERTY_NTFY_TOPIC);
+  Logger.log("ntfy トピックを削除しました。LINE 配信に戻ります。");
+}
+
+/** Sends a test notification to the configured ntfy topic. */
+function sendNtfyTest() {
+  const topic = (getScriptProperties().getProperty(PROPERTY_NTFY_TOPIC) || "").trim();
+  if (!topic) {
+    throw new Error("ntfy トピックが未設定です。setNtfyTopic(...) を先に実行してください。");
+  }
+  postToNtfy(
+    topic,
+    "RSS Notifier のテスト通知です。この通知が届いていれば、ntfy 配信は正常に動いています。",
+    "",
+  );
+  Logger.log("ntfy テスト通知を送信しました。");
+}
 
 /** Saves the LINE Messaging API channel access token to Script Properties. */
 function setLineChannelAccessToken(token) {
@@ -1002,9 +1220,11 @@ function validateSetup() {
   const lineToken = getScriptProperties().getProperty(PROPERTY_LINE_CHANNEL_ACCESS_TOKEN);
   const lineTarget = getScriptProperties().getProperty(PROPERTY_LINE_TARGET_ID);
   config.lineConfigured = !!(lineToken && lineTarget);
+  config.ntfyConfigured = !!getScriptProperties().getProperty(PROPERTY_NTFY_TOPIC);
+  config.deliveryChannel = config.ntfyConfigured ? "ntfy" : config.lineConfigured ? "line" : "none";
 
-  if (!config.lineConfigured) {
-    warnings.push("通知先が未設定です。LINE の設定を行ってください。");
+  if (config.deliveryChannel === "none") {
+    warnings.push("通知先が未設定です。ntfy か LINE の設定を行ってください。");
   }
 
   config.triggerInstalled = ScriptApp.getProjectTriggers().some(
