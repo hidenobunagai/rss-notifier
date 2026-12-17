@@ -20,6 +20,8 @@ const EXPORTS = [
   "setNtfyTopic",
   "clearNtfyTopic",
   "sendNtfyTest",
+  "setNtfyServer",
+  "clearNtfyServer",
   "parseSeenIds",
   "selectNewItems",
   "mergeSeenIds",
