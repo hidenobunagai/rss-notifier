@@ -34,6 +34,11 @@ const MAX_SEEN_IDS_JSON_LENGTH = 6000;
 const LEGACY_MAX_SEEN_IDS = 50; // entry cap of the raw-ID read state of older versions
 const SEEN_KEY_PREFIX = "h:"; // marks a hashed key; entries without it are legacy raw IDs
 const PROPERTY_FEED_URLS = "feedUrls"; // JSON array of feed URLs
+// Conditional-GET validators per feed, saved from the last 200 response so
+// the next fetch can send If-None-Match / If-Modified-Since and skip the
+// body (and its parsing) entirely when the server answers 304.
+const PROPERTY_FEED_ETAG_PREFIX = "feedEtag:"; // feedEtag:<feedUrl> = ETag value
+const PROPERTY_FEED_LAST_MODIFIED_PREFIX = "feedLastModified:"; // feedLastModified:<feedUrl> = Last-Modified value
 const MAX_NOTIFICATIONS_PER_RUN = 5; // max articles per feed per run (anti-spam); the rest waits for the next run
 // LINE Messaging API (LINE Notify was shut down in March 2025)
 const LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push";
@@ -487,15 +492,22 @@ function fetchFeedItems(feedUrl) {
  * wait is capped like the LINE retries, so a long Retry-After cannot push
  * the run past Apps Script's 6-minute limit.
  * @param {string} feedUrl
- * @returns {GoogleAppsScript.URL_Fetch.HTTPResponse}
+ * @returns {GoogleAppsScript.URL_Fetch.HTTPResponse|null} null on 304 Not Modified
  */
 function fetchFeedResponse(feedUrl) {
+  const props = getScriptProperties();
+  const validators = {};
+  const etag = props.getProperty(PROPERTY_FEED_ETAG_PREFIX + feedUrl);
+  const lastModified = props.getProperty(PROPERTY_FEED_LAST_MODIFIED_PREFIX + feedUrl);
+  if (etag) validators["If-None-Match"] = etag;
+  if (lastModified) validators["If-Modified-Since"] = lastModified;
   for (let attempt = 1; attempt <= FEED_MAX_RETRIES; attempt++) {
     const backoffMs = LINE_CHUNK_INTERVAL_MS * Math.pow(2, attempt - 1);
     let res;
     try {
       res = UrlFetchApp.fetch(feedUrl, {
         muteHttpExceptions: true,
+        headers: validators,
       });
     } catch (e) {
       if (attempt < FEED_MAX_RETRIES) {
@@ -508,7 +520,11 @@ function fetchFeedResponse(feedUrl) {
       throw e;
     }
     const code = res.getResponseCode();
-    if (code < 400) return res;
+    if (code === 304) return null; // not modified: no body to parse, no new items
+    if (code < 400) {
+      saveFeedValidators(props, feedUrl, res.getHeaders());
+      return res;
+    }
     if ((code === 429 || code >= 500) && attempt < FEED_MAX_RETRIES) {
       const retryMs = retryAfterMs(res.getHeaders());
       let waitMs = retryMs !== null ? retryMs : backoffMs;
@@ -524,12 +540,27 @@ function fetchFeedResponse(feedUrl) {
 }
 
 /**
+ * Stores a 200 response's ETag / Last-Modified for the next conditional
+ * fetch. A validator the server stopped sending is deleted, so a stale one
+ * cannot pin the feed to a 304 for a body it no longer matches.
+ */
+function saveFeedValidators(props, feedUrl, headers) {
+  const etag = getHeaderValue(headers, "ETag").trim();
+  const lastModified = getHeaderValue(headers, "Last-Modified").trim();
+  if (etag) props.setProperty(PROPERTY_FEED_ETAG_PREFIX + feedUrl, etag);
+  else props.deleteProperty(PROPERTY_FEED_ETAG_PREFIX + feedUrl);
+  if (lastModified) props.setProperty(PROPERTY_FEED_LAST_MODIFIED_PREFIX + feedUrl, lastModified);
+  else props.deleteProperty(PROPERTY_FEED_LAST_MODIFIED_PREFIX + feedUrl);
+}
+
+/**
  * Fetches and parses a feed.
  * @param {string} feedUrl
  * @returns {{title: string, items: Array<{id: string, title: string, link: string, date: Date}>}}
  */
 function fetchFeed(feedUrl) {
   const res = fetchFeedResponse(feedUrl);
+  if (!res) return { title: "", items: [] }; // 304 Not Modified
   const xmlText = decodeFeedText(res);
   const doc = XmlService.parse(xmlText);
   const root = doc.getRootElement();

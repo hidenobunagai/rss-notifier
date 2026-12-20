@@ -185,6 +185,75 @@ describe("fetchFeed retries", () => {
   });
 });
 
+describe("conditional GET (ETag / Last-Modified)", () => {
+  const respond = (code, headers = {}) => ({
+    getResponseCode: () => code,
+    getContentText: () => "",
+    getHeaders: () => headers,
+  });
+
+  test("200 の ETag / Last-Modified を保存し、次回は条件付きで取得して 304 なら記事なしにする", () => {
+    const sentHeaders = [];
+    const steps = [
+      respond(200, { ETag: '"v1"', "Last-Modified": "Tue, 15 Sep 2026 09:00:00 GMT" }),
+      respond(304),
+    ];
+    const fetch = (url, params) => {
+      sentHeaders.push((params && params.headers) || {});
+      return steps.shift();
+    };
+    const root = rss([{ title: "A1", link: "https://example.com/1", guid: "a1" }]);
+    const { api, get } = loadGas({ root, fetch });
+    expect(api.fetchFeedItems(FEED).map((it) => it.id)).toEqual(["a1"]);
+    expect(get("feedEtag:" + FEED)).toBe('"v1"');
+    expect(get("feedLastModified:" + FEED)).toBe("Tue, 15 Sep 2026 09:00:00 GMT");
+    expect(api.fetchFeedItems(FEED)).toEqual([]);
+    expect(sentHeaders[1]).toEqual({
+      "If-None-Match": '"v1"',
+      "If-Modified-Since": "Tue, 15 Sep 2026 09:00:00 GMT",
+    });
+  });
+
+  test("保存済みの検証子だけを送る（ETag のみ）", () => {
+    const sentHeaders = [];
+    const fetch = (url, params) => {
+      sentHeaders.push((params && params.headers) || {});
+      return respond(304);
+    };
+    const { api } = loadGas({
+      root: rss([]),
+      fetch,
+      properties: { ["feedEtag:" + FEED]: '"v9"' },
+    });
+    expect(api.fetchFeedItems(FEED)).toEqual([]);
+    expect(sentHeaders[0]).toEqual({ "If-None-Match": '"v9"' });
+  });
+
+  test("200 が検証子を返さなくなったら保存済みの検証子を消す", () => {
+    const { api, get } = loadGas({
+      root: rss([]),
+      fetch: () => respond(200, {}),
+      properties: { ["feedEtag:" + FEED]: '"old"', ["feedLastModified:" + FEED]: "Tue, 01 Sep 2026 00:00:00 GMT" },
+    });
+    api.fetchFeedItems(FEED);
+    expect(get("feedEtag:" + FEED)).toBeUndefined();
+    expect(get("feedLastModified:" + FEED)).toBeUndefined();
+  });
+
+  test("304 の run では通知も既読状態の変更もしない", () => {
+    const captured = [];
+    const fetch = (url, params) => {
+      captured.push({ url, params });
+      if (url === FEED) return respond(304);
+      return respond(200, {});
+    };
+    const { api, get } = loadGas({ properties: LINE_SETUP, fetch, root: rss(rawItemsFor(2)) });
+    api.processFeed(FEED);
+    expect(captured.filter((c) => c.url === LINE_PUSH_URL)).toEqual([]);
+    expect(get("seenIds:" + FEED)).toBe("[]");
+  });
+});
+
 describe("retryAfterMs", () => {
   const NOW = Date.parse("Wed, 21 Oct 2026 07:28:00 GMT");
 
