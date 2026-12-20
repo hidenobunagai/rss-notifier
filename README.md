@@ -13,6 +13,7 @@ A lightweight Google Apps Script (GAS) service that monitors RSS/Atom feeds and 
 - **Multi-Feed Polling**: Periodically fetches and parses RSS 2.0, RSS 1.0 (RDF) and Atom 1.0 feeds, honouring the XML declaration's encoding (e.g. Shift_JIS) when the server sends no charset.
 - **Two Delivery Channels**: [ntfy](https://ntfy.sh) (no monthly per-recipient quota; recommended) or the LINE Messaging API. When an ntfy topic is set it takes precedence; clearing it falls back to LINE.
 - **Quota-Friendly Batching**: New articles from all feeds are batched, so a run usually costs a single push.
+- **Conditional GET**: Each feed's `ETag` / `Last-Modified` is stored, so unchanged feeds answer `304 Not Modified` and are neither downloaded in full nor parsed.
 - **Spam & Rate-Limit Protection**: Caps articles per feed per run (`MAX_NOTIFICATIONS_PER_RUN`), and retries 429 / 5xx / network errors with exponential backoff (or `Retry-After`). Each push carries an `X-Line-Retry-Key`, so a retry never delivers a message twice.
 - **Persistent Read State**: Stores hashed IDs of the newest 200 articles per feed in `Script Properties`, so articles are never notified twice, even in long feeds.
 - **Safe Feed Addition**: A newly added feed's existing articles are marked as read on its first check; only later articles are notified.
