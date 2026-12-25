@@ -732,15 +732,20 @@ function parseAtom(root, feedUrl) {
     const titleEl = e.getChild("title", ns);
     const title = titleEl ? titleEl.getText() : "";
 
-    // <link>: prefer rel="alternate", else the first href
+    // <link>: the article link is rel="alternate" (a missing rel defaults
+    // to "alternate" per RFC 4287). Other rels must not be used: "self" is
+    // the feed/entry's own URL and "enclosure" is an attached file, so
+    // picking one would send a wrong link and, when <id> is missing, make
+    // distinct entries share one fallback ID and suppress each other.
     let link = "";
     const links = e.getChildren("link", ns);
     for (const linkEl of links) {
       const relAttr = linkEl.getAttribute("rel");
-      const rel = relAttr ? relAttr.getValue() : "";
+      const rel = relAttr ? relAttr.getValue().trim().toLowerCase() : "";
       const hrefAttr = linkEl.getAttribute("href");
       const href = hrefAttr ? hrefAttr.getValue() : "";
       if (!href) continue;
+      if (rel !== "" && rel !== "alternate") continue;
       if (rel === "alternate") {
         link = href;
         break;

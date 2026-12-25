@@ -934,6 +934,57 @@ describe("parseAtom の ID", () => {
 // The Moody Blues Atom feed uses relative hrefs (<link href="/blog/x"/>). After
 // 6868457 kept them out of embed.url, notification titles stayed unclickable.
 // Links are now resolved against the feed URL before notifying.
+describe("parseAtom の link rel 選択", () => {
+  const entryWithLinks = (title, id, links) =>
+    el("entry", "", [
+      el("title", title),
+      el("id", id),
+      el("updated", "2026-09-15T09:00:00Z"),
+      ...links.map(([rel, href]) => el("link", "", [], rel === null ? { href } : { rel, href })),
+    ]);
+
+  test("rel=self だけの entry は記事リンクなしになる", () => {
+    const root = el("feed", "", [
+      entryWithLinks("T1", "id-1", [["self", "https://example.com/feed.xml"]]),
+    ]);
+    const { api } = loadGas({ root, fetch: okFetch() });
+    expect(api.fetchFeedItems(FEED).map((it) => it.link)).toEqual([""]);
+  });
+
+  test("enclosure より alternate が選ばれ、self は alternate の前でも無視される", () => {
+    const root = el("feed", "", [
+      entryWithLinks("T1", "id-1", [
+        ["self", "https://example.com/feed.xml"],
+        ["enclosure", "https://example.com/ep1.mp3"],
+        ["alternate", "https://example.com/articles/1"],
+      ]),
+    ]);
+    const { api } = loadGas({ root, fetch: okFetch() });
+    expect(api.fetchFeedItems(FEED).map((it) => it.link)).toEqual([
+      "https://example.com/articles/1",
+    ]);
+  });
+
+  test("rel なしの link は alternate として使われる (RFC 4287 の既定)", () => {
+    const root = el("feed", "", [
+      entryWithLinks("T1", "id-1", [[null, "https://example.com/articles/1"]]),
+    ]);
+    const { api } = loadGas({ root, fetch: okFetch() });
+    expect(api.fetchFeedItems(FEED).map((it) => it.link)).toEqual([
+      "https://example.com/articles/1",
+    ]);
+  });
+
+  test("<id> が空で self しかない entry 同士は ID が衝突しない", () => {
+    const root = el("feed", "", [
+      entryWithLinks("T1", "", [["self", "https://example.com/feed.xml"]]),
+      entryWithLinks("T2", "", [["self", "https://example.com/feed.xml"]]),
+    ]);
+    const { api } = loadGas({ root, fetch: okFetch() });
+    expect(api.fetchFeedItems(FEED).map((it) => it.id)).toEqual(["T1", "T2"]);
+  });
+});
+
 describe("resolveLink: 記事リンクの絶対 URL 解決", () => {
   const ATOM_FEED = "https://www.moodyblues.com/rss/blog-entries.xml";
 
