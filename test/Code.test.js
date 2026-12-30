@@ -240,6 +240,29 @@ describe("conditional GET (ETag / Last-Modified)", () => {
     expect(get("feedLastModified:" + FEED)).toBeUndefined();
   });
 
+  test("パースできない 200 では検証子を保存せず、次回は全文を再取得して記事を取り戻す", () => {
+    const sentHeaders = [];
+    const fetch = (url, params) => {
+      sentHeaders.push((params && params.headers) || {});
+      return respond(200, { ETag: '"v1"', "Last-Modified": "Tue, 15 Sep 2026 09:00:00 GMT" });
+    };
+    // The harness's XmlService.parse always succeeds, so an unsupported root
+    // element stands in for a body that cannot be parsed as a feed.
+    let currentRoot = el("html");
+    const { api, get } = loadGas({ root: () => currentRoot, fetch });
+    expect(() => api.fetchFeedItems(FEED)).toThrow("Unsupported feed root: html");
+    expect(get("feedEtag:" + FEED)).toBeUndefined();
+    expect(get("feedLastModified:" + FEED)).toBeUndefined();
+
+    currentRoot = rss([{ title: "A1", link: "https://example.com/1", guid: "a1" }]);
+    expect(api.fetchFeedItems(FEED).map((it) => it.id)).toEqual(["a1"]);
+    // No validators were stored by the failed run, so the retry fetched the
+    // full body instead of being answered 304 for content it never parsed.
+    expect(sentHeaders[1]).toEqual({});
+    expect(get("feedEtag:" + FEED)).toBe('"v1"');
+    expect(get("feedLastModified:" + FEED)).toBe("Tue, 15 Sep 2026 09:00:00 GMT");
+  });
+
   test("304 の run では通知も既読状態の変更もしない", () => {
     const captured = [];
     const fetch = (url, params) => {
