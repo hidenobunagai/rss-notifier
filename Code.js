@@ -522,7 +522,8 @@ function fetchFeedResponse(feedUrl) {
     const code = res.getResponseCode();
     if (code === 304) return null; // not modified: no body to parse, no new items
     if (code < 400) {
-      saveFeedValidators(props, feedUrl, res.getHeaders());
+      // The validators are NOT saved here: fetchFeed saves them only after
+      // the body has parsed successfully (see saveFeedValidators).
       return res;
     }
     if ((code === 429 || code >= 500) && attempt < FEED_MAX_RETRIES) {
@@ -543,6 +544,10 @@ function fetchFeedResponse(feedUrl) {
  * Stores a 200 response's ETag / Last-Modified for the next conditional
  * fetch. A validator the server stopped sending is deleted, so a stale one
  * cannot pin the feed to a 304 for a body it no longer matches.
+ * Callers must invoke this only after the response body has been parsed
+ * successfully: saving the validators of a body that failed to parse would
+ * make the next run send them, receive a 304, and silently lose the very
+ * articles this run failed on — the failure would never be retried.
  */
 function saveFeedValidators(props, feedUrl, headers) {
   const etag = getHeaderValue(headers, "ETag").trim();
@@ -566,18 +571,24 @@ function fetchFeed(feedUrl) {
   const root = doc.getRootElement();
   const name = root.getName().toLowerCase();
 
+  let parsed;
   if (name === "rss") {
     const channel = root.getChild("channel");
-    return { title: getChildText(channel, "title"), items: parseRssChannel(channel, feedUrl) };
+    parsed = { title: getChildText(channel, "title"), items: parseRssChannel(channel, feedUrl) };
   } else if (name === "rdf") {
     const channel = root.getChildren().find((child) => child.getName().toLowerCase() === "channel");
-    return { title: channel ? getChildText(channel, "title") : "", items: parseRdf(root, feedUrl) };
+    parsed = { title: channel ? getChildText(channel, "title") : "", items: parseRdf(root, feedUrl) };
   } else if (name === "feed") {
     const titleEl = root.getChild("title", root.getNamespace());
-    return { title: titleEl ? titleEl.getText() : "", items: parseAtom(root, feedUrl) };
+    parsed = { title: titleEl ? titleEl.getText() : "", items: parseAtom(root, feedUrl) };
   } else {
     throw new Error("Unsupported feed root: " + name);
   }
+  // Only now, with the body parsed, may the validators be stored: a parse
+  // failure above leaves the previous validators untouched, so the next run
+  // re-fetches the full body and retries instead of being answered 304.
+  saveFeedValidators(getScriptProperties(), feedUrl, res.getHeaders());
+  return parsed;
 }
 
 /**
